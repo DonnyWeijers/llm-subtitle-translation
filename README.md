@@ -1,5 +1,7 @@
 # LLM subtitle translation
 
+[![Tests](https://github.com/DonnyWeijers/llm-subtitle-translation/actions/workflows/tests.yml/badge.svg)](https://github.com/DonnyWeijers/llm-subtitle-translation/actions/workflows/tests.yml)
+
 A small, production-running service that translates subtitles (English → Dutch) with LLMs, and the benchmark used to
 pick its models. It works as a minimal **AI gateway**: tiered model routing with fallback across providers, free
 automated quality gates, an LLM judge on a sample, per-app API keys with a monthly cap, and **exact cost per call**.
@@ -15,20 +17,7 @@ In production since October 2026: about 1,900 translation calls in the first thr
 
 ## How a translation flows
 
-```mermaid
-flowchart LR
-  B[Bazarr] -- "POST /api/translate/content<br/>(lines of one subtitle)" --> S[subtrans]
-  S -- "100-line batches" --> T1["Step 1: cheap model<br/>(GPT-6 Luna)"]
-  T1 --> C{"Free checks<br/>missing · untranslated ·<br/>odd length · shifted"}
-  C -- pass --> R[Translated lines back to Bazarr]
-  C -- fail --> RB["Redo failing batches:<br/>step 1 at higher effort,<br/>then step 2 (Gemini 3.7 Flash)"]
-  RB --> C2{Checks again}
-  C2 -- pass --> R
-  C2 -- fail --> W["Whole file with step 2;<br/>still failing = 'weak'"]
-  W --> R
-  S -. "random 20 %" .-> J["LLM judge on a<br/>100-line sample"]
-  S -. "every call" .-> L[("costs.jsonl<br/>state.json")]
-```
+![How a translation flows](diagrams/flow.svg)
 
 - **Routing and fallback**: a batch with missing or unparsable lines is retried once, then sent to the other step's
   model (another model family), so one bad batch never leaves English on screen.
@@ -147,6 +136,9 @@ python3 -m unittest discover tests
 
 Settings (environment): `TIER1`, `TIER2`, `JUDGE`, `JUDGE_RATE`, `RETRY_EFFORTS`, `OPENROUTER_KEY_FILE`, `DATA`,
 `PORT`. In Bazarr: translator `lingarr`, URL `http://subtrans:9876`.
+
+The API has no login. Keep it on an internal Docker network or on localhost, as the example does: anyone who
+can reach the port can spend the key's budget.
 
 ## License
 

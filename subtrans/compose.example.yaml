@@ -19,6 +19,6 @@ services:
       - ./data:/data
       - ./secrets:/run/secrets/openrouter:ro
     ports:
-      - "8791:9876"
+      - "127.0.0.1:8791:9876"   # no login on the API: localhost only; Bazarr reaches it as http://subtrans:9876
     read_only: true
     restart: unless-stopped
