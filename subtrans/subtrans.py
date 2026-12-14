@@ -236,8 +236,9 @@ def translate_all(lines, tier, lang, title, effort=None):
 def handle_translate(req):
     lines = [(int(x["position"]), x["line"]) for x in req.get("lines", []) if str(x.get("line", "")).strip()]
     title = req.get("title") or "?"
-    path = req.get("translatedSubtitlePath") or title
     lang = LANG.get((req.get("targetLanguage") or "nl")[:2], req.get("targetLanguage") or "Dutch")
+    # state is kept per translated file; without a path, per title and language, so two languages don't share one entry
+    path = req.get("translatedSubtitlePath") or (title if lang == "Dutch" else f"{title} [{lang}]")
     state = load("state.json", {})
     tier = int((state.get(path) or {}).get("next_tier") or 1)
     # the source subtitle's file name comes after " · " in the title Bazarr sends
