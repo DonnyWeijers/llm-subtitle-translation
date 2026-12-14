@@ -45,6 +45,11 @@ JUDGE_RATE = float(os.environ.get("JUDGE_RATE", 0.2))  # spot check: 1 in 5 tran
 # free checks: share of lines (shift: of 8-line windows) above which a translation fails. Calibrated on the benchmark:
 # good models 0-0.5 % shifted windows, models that shift lines 2-30 %
 LIMITS = {"missing": 0.02, "untranslated": 0.03, "odd_length": 0.03, "shifted": 0.015}
+# Japanese translated from a speech-to-text transcript (None = measured, never fails): the shift check compares line
+# lengths, but a transcript cuts sentences into 2-second cues and Japanese (verb last) moves clauses across them, so
+# good translations scored 1.5-9 %. Japanese from normal English subtitles scored about 1 % and keeps the check.
+# Transcript sources: file names in $DATA/whisper_sources.json (optional, a JSON list written by whatever made them)
+WHISPER_JA_LIMITS = {"shifted": None}
 BATCH = 100
 REASONING = {"openai/gpt-6-luna": {"effort": "low"}}  # as benchmarked
 # retries of failing batches before step 2 (measured per 100 lines: Luna low $0.00085, medium $0.0012, high $0.0017,
@@ -52,7 +57,11 @@ REASONING = {"openai/gpt-6-luna": {"effort": "low"}}  # as benchmarked
 # not), so another Luna pass usually comes out clean; more effort is no guarantee
 RETRY_EFFORTS = os.environ.get("RETRY_EFFORTS", "medium,high,xhigh").split(",")
 EUR_PER_USD = float(os.environ.get("EUR_PER_USD", 0.86))
-LANG = {"nl": "Dutch", "en": "English"}
+LANG = {"nl": "Dutch", "en": "English", "ja": "Japanese"}
+# odd_length check: allowed translated/English character ratio per target language. Japanese needs far fewer
+# characters than English (typically 0.3-0.6x), so the Dutch range would fail almost every line
+RATIO = {"Japanese": (0.12, 1.3)}
+DEFAULT_RATIO = (0.4, 2.2)
 LOCK = threading.Lock()
 
 INSTRUCTION = """You are an assistant that translates subtitles to {lang}.
@@ -189,13 +198,14 @@ def corr(a, b):
     return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (va * vb) ** 0.5 if va and vb else 0.0
 
 
-def checks(lines, translated):
+def checks(lines, translated, lang="Dutch", whisper=False):
     """Free quality checks -> ({name: share}, [failed names]). No LLM involved."""
+    lo, hi = RATIO.get(lang, DEFAULT_RATIO)
     n = max(1, len(lines))
     missing = sum(1 for p, _ in lines if not clean(translated.get(p)))
     untr = sum(1 for p, en in lines if len(clean(en).split()) >= 4 and clean(translated.get(p)).lower() == clean(en).lower())
     longs = [(len(clean(en)), len(clean(translated.get(p)))) for p, en in lines if len(clean(en)) >= 25]
-    odd = sum(1 for e, d in longs if d and not 0.4 <= d / e <= 2.2)
+    odd = sum(1 for e, d in longs if d and not lo <= d / e <= hi)
     # text shifted to a neighbouring line: in an 8-line window the Dutch lengths follow the English lengths of the
     # line before/after better than their own
     E = [len(clean(en)) for _, en in lines]
@@ -208,7 +218,8 @@ def checks(lines, translated):
         bad += near > own + 0.25 and own < 0.6
     res = {"missing": missing / n, "untranslated": untr / n, "odd_length": odd / max(1, len(longs)),
            "shifted": bad / max(1, wins)}
-    return {k: round(v, 4) for k, v in res.items()}, [k for k, v in res.items() if v > LIMITS[k]]
+    lim = {**LIMITS, **(WHISPER_JA_LIMITS if whisper and lang == "Japanese" else {})}
+    return {k: round(v, 4) for k, v in res.items()}, [k for k, v in res.items() if lim[k] is not None and v > lim[k]]
 
 
 def translate_all(lines, tier, lang, title, effort=None):
@@ -229,9 +240,11 @@ def handle_translate(req):
     lang = LANG.get((req.get("targetLanguage") or "nl")[:2], req.get("targetLanguage") or "Dutch")
     state = load("state.json", {})
     tier = int((state.get(path) or {}).get("next_tier") or 1)
+    # the source subtitle's file name comes after " · " in the title Bazarr sends
+    whisper = title.split(" · ")[-1] in load("whisper_sources.json", [])
     t0 = time.time()
     translated, usd, models = translate_all(lines, tier, lang, title)
-    check, failed = checks(lines, translated)
+    check, failed = checks(lines, translated, lang, whisper)
     first = None
     if failed and tier == 1:  # fix it straight away: a broken translation should not wait for anything
         first = {"model": TIERS[1], "checks": check, "failed": failed, "redo": []}
@@ -240,7 +253,7 @@ def handle_translate(req):
         # fails; the whole file is checked after each pass, and only if it still fails is the whole file redone with
         # Gemini
         def bad_batches():
-            return [b for b in (lines[i:i + BATCH] for i in range(0, len(lines), BATCH)) if checks(b, translated)[1]]
+            return [b for b in (lines[i:i + BATCH] for i in range(0, len(lines), BATCH)) if checks(b, translated, lang, whisper)[1]]
         for step, effort in [(1, e) for e in RETRY_EFFORTS if e] + [(2, None)]:
             bad = bad_batches()
             if not failed or not bad:
@@ -252,7 +265,7 @@ def handle_translate(req):
             usd += usd2
             models |= models2
             tier = step
-            check, failed = checks(lines, translated)
+            check, failed = checks(lines, translated, lang, whisper)
             first["redo"].append({"model": TIERS[step], "effort": effort, "batches": len(bad), "failed": failed})
         if failed:
             print(f"{now()} {title}: still {failed} {check}, step 2 whole file", flush=True)
@@ -260,14 +273,17 @@ def handle_translate(req):
             translated, usd2, models2 = translate_all(lines, tier, lang, title)
             usd += usd2
             models |= models2
-            check, failed = checks(lines, translated)
+            check, failed = checks(lines, translated, lang, whisper)
             first["redo"].append({"model": TIERS[2], "effort": None, "batches": "all", "failed": failed})
     missing = len(lines) - len(translated)
-    score, judge_usd = judge(lines, translated, title) if random.random() < JUDGE_RATE else ({}, 0.0)
+    # the judge rubric is for Dutch; other target languages only get the free checks
+    score, judge_usd = (judge(lines, translated, title) if lang == "Dutch" and random.random() < JUDGE_RATE
+                        else ({}, 0.0))
     overall = score.get("overall")
     weak = bool(failed)
-    entry = {"title": title, "tier": tier, "model": TIERS[tier], "models_used": sorted(models), "lines": len(lines),
-             "missing": missing, "checks": check, "failed_checks": failed, "step1": first,
+    entry = {"title": title, "lang": lang, "tier": tier, "model": TIERS[tier], "models_used": sorted(models),
+             "lines": len(lines), "missing": missing, "whisper_source": whisper, "checks": check,
+             "failed_checks": failed, "step1": first,
              "score": overall, "accuracy": score.get("accuracy"), "fluency": score.get("fluency"),
              "problems": (score.get("problems") or [])[:5], "weak": weak, "usd": round(usd, 5),
              "judge_usd": round(judge_usd, 5), "seconds": round(time.time() - t0), "at": now(),
@@ -336,7 +352,9 @@ def stats():
             "translations": len(cur), "translations_month": sum(1 for e in cur if e["at"].startswith(month)),
             **by_tier, "avg_score": round(sum(scored) / len(scored), 1) if scored else None,
             "weak": sum(1 for e in cur if e.get("weak")),
-            "weak_after_step2": [e["title"].split(" · ")[0] for e in cur if e.get("weak") and e["tier"] == 2][:10],
+            # translations into another language than Dutch carry it: " [JA]"
+            "weak_after_step2": [e["title"].split(" · ")[0] + ("" if e.get("lang", "Dutch") == "Dutch" else
+                                 f" [{e['lang'][:2].upper()}]") for e in cur if e.get("weak") and e["tier"] == 2][:10],
             "luna_checks": luna_checks(cur), "judged": len(scored), "judge_rate": JUDGE_RATE, "limits": LIMITS,
             "tiers": {f"step{t}": m for t, m in TIERS.items()}, "judge": JUDGE, "threshold": THRESHOLD,
             "openrouter": balance(), "updated": now()}

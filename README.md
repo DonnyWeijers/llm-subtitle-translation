@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/DonnyWeijers/llm-subtitle-translation/actions/workflows/tests.yml/badge.svg)](https://github.com/DonnyWeijers/llm-subtitle-translation/actions/workflows/tests.yml)
 
-A small, production-running service that translates subtitles (English → Dutch) with LLMs, and the benchmark used to
+A small, production-running service that translates subtitles (English → Dutch, also Japanese) with LLMs, and the benchmark used to
 pick its models. It works as a minimal **AI gateway**: tiered model routing with fallback across providers, free
 automated quality gates, an LLM judge on a sample, per-app API keys with a monthly cap, and **exact cost per call**.
 
@@ -55,6 +55,10 @@ KEYS="Subtitles=subtitles.key,Benchmarks=bench.key" COSTS=data/costs.jsonl OUT=s
 | untranslated | 3 % of lines (≥ 4 words) identical to the English | English left on screen |
 | odd_length | 3 % of lines (English ≥ 25 characters) with a Dutch/English length ratio outside 0.4–2.2 | merged or split lines |
 | shifted | 1.5 % of 8-line windows where the Dutch line lengths follow the English of the line before or after better than their own | text on the wrong line, which appears at the wrong moment on screen |
+
+Japanese as target language (`targetLanguage: ja`) uses a length ratio of 0.12–1.3, gets no judge (the rubric is
+for Dutch), and skips `shifted` when the English source is a speech-to-text transcript (file names listed in
+`$DATA/whisper_sources.json`): its 2-second cues make good Japanese translations look shifted.
 
 The limits were calibrated on the benchmark output: every model the benchmark flagged for shifting or dropping
 lines fails them, every model it rated well passes (GPT-6 Luna: 0.5 % shifted windows).
