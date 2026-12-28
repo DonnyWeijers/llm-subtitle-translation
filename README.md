@@ -1,6 +1,8 @@
 # LLM subtitle translation
 
-A small, production-running service that translates subtitles (English → Dutch) with LLMs, and the benchmark used to
+[![Tests](https://github.com/DonnyWeijers/llm-subtitle-translation/actions/workflows/tests.yml/badge.svg)](https://github.com/DonnyWeijers/llm-subtitle-translation/actions/workflows/tests.yml)
+
+A small, production-running service that translates subtitles (English → Dutch, also Japanese) with LLMs, and the benchmark used to
 pick its models. It works as a minimal **AI gateway**: tiered model routing with fallback across providers, free
 automated quality gates, an LLM judge on a sample, per-app API keys with a monthly cap, and **exact cost per call**.
 
@@ -15,20 +17,7 @@ In production since October 2026: about 1,900 translation calls in the first thr
 
 ## How a translation flows
 
-```mermaid
-flowchart LR
-  B[Bazarr] -- "POST /api/translate/content<br/>(lines of one subtitle)" --> S[subtrans]
-  S -- "100-line batches" --> T1["Step 1: cheap model<br/>(GPT-6 Luna)"]
-  T1 --> C{"Free checks<br/>missing · untranslated ·<br/>odd length · shifted"}
-  C -- pass --> R[Translated lines back to Bazarr]
-  C -- fail --> RB["Redo failing batches:<br/>step 1 at higher effort,<br/>then step 2 (Gemini 3.7 Flash)"]
-  RB --> C2{Checks again}
-  C2 -- pass --> R
-  C2 -- fail --> W["Whole file with step 2;<br/>still failing = 'weak'"]
-  W --> R
-  S -. "random 20 %" .-> J["LLM judge on a<br/>100-line sample"]
-  S -. "every call" .-> L[("costs.jsonl<br/>state.json")]
-```
+![How a translation flows](diagrams/flow.svg)
 
 - **Routing and fallback**: a batch with missing or unparsable lines is retried once, then sent to the other step's
   model (another model family), so one bad batch never leaves English on screen.
@@ -66,6 +55,10 @@ KEYS="Subtitles=subtitles.key,Benchmarks=bench.key" COSTS=data/costs.jsonl OUT=s
 | untranslated | 3 % of lines (≥ 4 words) identical to the English | English left on screen |
 | odd_length | 3 % of lines (English ≥ 25 characters) with a Dutch/English length ratio outside 0.4–2.2 | merged or split lines |
 | shifted | 1.5 % of 8-line windows where the Dutch line lengths follow the English of the line before or after better than their own | text on the wrong line, which appears at the wrong moment on screen |
+
+Japanese as target language (`targetLanguage: ja`) uses a length ratio of 0.12–1.3, gets no judge (the rubric is
+for Dutch), and skips `shifted` when the English source is a speech-to-text transcript (file names listed in
+`$DATA/whisper_sources.json`): its 2-second cues make good Japanese translations look shifted.
 
 The limits were calibrated on the benchmark output: every model the benchmark flagged for shifting or dropping
 lines fails them, every model it rated well passes (GPT-6 Luna: 0.5 % shifted windows).
@@ -147,6 +140,9 @@ python3 -m unittest discover tests
 
 Settings (environment): `TIER1`, `TIER2`, `JUDGE`, `JUDGE_RATE`, `RETRY_EFFORTS`, `OPENROUTER_KEY_FILE`, `DATA`,
 `PORT`. In Bazarr: translator `lingarr`, URL `http://subtrans:9876`.
+
+The API has no login. Keep it on an internal Docker network or on localhost, as the example does: anyone who
+can reach the port can spend the key's budget.
 
 ## License
 

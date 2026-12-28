@@ -45,6 +45,18 @@ class Checks(unittest.TestCase):
         tr = {p: dutch(EN[p + 1]) if p + 1 < len(EN) else "" for p, _ in LINES}
         self.assertIn("shifted", subtrans.checks(LINES, tr)[1])
 
+    def test_japanese_is_short_and_still_passes(self):
+        short = {p: "あ" * max(2, len(t) // 3) for p, t in LINES}
+        self.assertIn("odd_length", subtrans.checks(LINES, short, "Dutch")[1])
+        self.assertNotIn("odd_length", subtrans.checks(LINES, short, "Japanese")[1])
+
+    def test_shift_check_off_for_japanese_from_a_transcript(self):
+        tr = {p: dutch(EN[p + 1]) if p + 1 < len(EN) else "x" for p, _ in LINES}
+        self.assertIn("shifted", subtrans.checks(LINES, tr, "Japanese")[1])
+        res, failed = subtrans.checks(LINES, tr, "Japanese", whisper=True)
+        self.assertNotIn("shifted", failed)
+        self.assertGreater(res["shifted"], subtrans.LIMITS["shifted"])
+
 
 if __name__ == "__main__":
     unittest.main()
