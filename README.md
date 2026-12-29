@@ -8,7 +8,7 @@ automated quality gates, an LLM judge on a sample, per-app API keys with a month
 
 - `subtrans/`: the service (Python, standard library only), compatible with the Lingarr API that
   [Bazarr](https://www.bazarr.media/) uses as a translator.
-- `bench/`: the benchmark: translate the same passages with 20+ models, score them with chrF, a line-alignment
+- `bench/`: the benchmark: translate the same passages with 14 models, score them with chrF, a line-alignment
   check and blind LLM judges anchored on a human translation.
 - `spend/`: spend and budget per app and per model, as one JSON status for a dashboard.
 - `tests/`: unit tests for parsing and the quality checks.
