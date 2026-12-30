@@ -26,7 +26,8 @@ only what fails, and logs the exact cost of every call. In production since Octo
   by step 2. A retry replaces a batch only if it fails less. What still fails at the end is marked `weak`.
 - **Judge:** Claude Sonnet 5.5 scores 100 lines of one in five translations. That gives the quality figure and decides
   nothing: on every file it would cost more than translating with the cheap model.
-- **Cost:** each call goes to `costs.jsonl` with OpenRouter's own `usage.cost`. `GET /api/stats` gives the totals.
+- **Cost:** each call goes to `costs.jsonl` with OpenRouter's own `usage.cost`. `GET /api/stats` gives the
+  totals. The models and limits in use are in `settings.json` in the same folder, for the dashboard.
 
 ### The free checks
 

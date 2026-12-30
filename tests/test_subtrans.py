@@ -147,6 +147,11 @@ class Stats(unittest.TestCase):
         self.assertEqual((s["luna_checks"]["checked"], s["luna_checks"]["failed"]), (3, 2))
         self.assertEqual(s["eur_month"], round(subtrans.EUR_PER_USD, 3))
 
+    def test_settings_are_plain_json(self):
+        s = json.loads(json.dumps(subtrans.settings()))
+        self.assertEqual(s["steps"], {str(t): m for t, m in subtrans.TIERS.items()})
+        self.assertEqual(s["best_first_eur"], subtrans.BEST_FIRST_EUR)
+
 
 if __name__ == "__main__":
     unittest.main()

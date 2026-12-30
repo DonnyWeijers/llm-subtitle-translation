@@ -425,6 +425,12 @@ def stats():
             "openrouter": balance(), "updated": now()}
 
 
+def settings():
+    """What a dashboard needs next to state.json and costs.jsonl to read them; written to settings.json at the start."""
+    return {"steps": {str(t): m for t, m in TIERS.items()}, "best_first_eur": BEST_FIRST_EUR, "limits": LIMITS,
+            "judge": JUDGE, "judge_rate": JUDGE_RATE, "threshold": THRESHOLD}
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def reply(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -468,6 +474,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(DATA, exist_ok=True)
+    save("settings.json", settings())
     print(f"{now()} subtrans on :{PORT}, steps {TIERS}, free checks {LIMITS}, judge {JUDGE} on {JUDGE_RATE:.0%}",
           flush=True)
     http.server.ThreadingHTTPServer(("", PORT), Handler).serve_forever()
