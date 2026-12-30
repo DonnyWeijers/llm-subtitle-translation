@@ -1,6 +1,9 @@
 """Unit tests for the parts of the quarterly benchmark that decide something. No network."""
+import contextlib
+import io
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -79,7 +82,7 @@ class Verdict(unittest.TestCase):
 
     def test_only_passages_every_judge_scored_count(self):
         one = [r for r in judged("new", [80, 80]) if not (r["segment"] == 1 and r["judge"] == q.judge.JUDGES[0])]
-        self.assertEqual(q.score_per_passage(one, "new"), {0: 80})
+        self.assertEqual(q.scores(one, "new"), {0: 80})
 
 
 class Finalists(unittest.TestCase):
@@ -90,12 +93,12 @@ class Finalists(unittest.TestCase):
 
 class Refused(unittest.TestCase):
     def calls(self, message, refusals):
-        answers = [RuntimeError(message)] * refusals + [{"ok": 1}]
-        with mock.patch.object(q.bench, "http_json", side_effect=answers), mock.patch.object(q.bench.time, "sleep") as sleep:
+        answers = [RuntimeError(message)] * refusals + [{"choices": [{"message": {"content": "ok"}}], "usage": {"cost": 1}}]
+        with mock.patch.object(q.subtrans, "post", side_effect=answers), mock.patch.object(q.bench.time, "sleep") as sleep:
             return q.bench.openrouter({}), sleep.call_count
 
     def test_waits_while_credit_is_reserved(self):
-        self.assertEqual(self.calls("HTTP 402: ... given your current in-flight requests", 2), ({"ok": 1}, 2))
+        self.assertEqual(self.calls("HTTP 402: ... given your current in-flight requests", 2), (("ok", 1.0), 2))
 
     def test_a_real_refusal_is_not_repeated(self):
         with self.assertRaises(RuntimeError):
@@ -127,6 +130,74 @@ class Budget(unittest.TestCase):
             while writer.is_alive():
                 self.assertAlmostEqual(q.spent(folder), 2.0)
             writer.join()
+
+
+class WholeRun(unittest.TestCase):
+    """quarterly.py from start to report, with a fake OpenRouter."""
+    MODELS = [model("openai/gpt-6-luna", 0.3), model("openai/gpt-6.2-sol", 6.0), model("anthropic/claude-sonnet-5.5", 9),
+              model("openai/gpt-6-sol", 9), model("x-ai/grok-4.7", 9),
+              *(model(f"a/m{i}", 0.2, created=9e9) for i in range(5)), model("a/shifts", 0.2, created=9e9)]
+    QUALITY = {"a/m4": 90, "a/m0": 60, "openai/gpt-6.2-sol": 84}
+
+    def setUp(self):
+        self.calls, folder = [], tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+        with open(self.path("testset.json"), "w") as f:
+            json.dump([{"id": i, "round": 1 + i // 8, "title": "x", "ref": "Een regel" if i < 8 else "",
+                        "src": [f"{n} " + "word " * (3 + n * 7 % 11) for n in range(100)]} for i in range(12)], f)
+        with open(self.path("README.md"), "w") as f:
+            f.write(f"before\n{q.MARK[0]}\n{q.MARK[1]}\nafter\n")
+
+    def path(self, *parts):
+        return os.path.join(self.folder, *parts)
+
+    def post(self, body, _key, _timeout):
+        self.calls.append(body["model"])
+        user = body["messages"][1]["content"]
+        if "DUTCH SUBTITLE" in user:
+            made_by = re.search(r"\[(.+?)\]", user)
+            text = json.dumps({"overall": self.QUALITY.get(made_by[1], 75) if made_by else 65})
+        else:
+            left_out = 50 if body["model"] == "a/shifts" else 0
+            text = json.dumps([{"index": x["index"], "content": f"[{body['model']}] " + x["content"].replace("word", "wat")}
+                               for x in json.loads(user)[left_out:]])
+        return {"choices": [{"message": {"content": text}}], "usage": {"cost": 0.001}}
+
+    def run_it(self, *extra):
+        argv = ["quarterly.py", "--testset", self.path("testset.json"), "--out", self.path("out"), "--run", "r",
+                "--results", self.path("results"), "--readme", self.path("README.md"), *extra]
+        self.calls.clear()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(q.bench, "OR_KEY", "k"), \
+                mock.patch.object(q.subtrans, "post", self.post), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(q, "get", lambda path: json.dumps({"data": self.MODELS}) if "models" in path else ""):
+            q.main()
+        return len(self.calls)
+
+    def test_from_candidates_to_readme(self):
+        self.assertEqual(self.run_it("--dry-run"), 0)
+        self.assertGreater(self.run_it(), 0)
+        with open(self.path("results", "r.json")) as f:
+            rows = {r["model"]: r for r in json.load(f)["models"]}
+        self.assertEqual(next(iter(rows)), "a/m4")  # the best one was found by the first look, not by chrF
+        self.assertEqual((rows["a/m4"]["judged_passages"], rows["a/m4"]["third_passages"]), (12, 12))
+        self.assertIsNone(rows["a/m0"]["judges"])  # stopped at the first look
+        self.assertEqual(rows["a/m0"]["first_look"], 60)
+        self.assertIsNone(rows["a/shifts"]["first_look"])  # stopped at the free checks
+        with open(self.path("README.md")) as f:
+            readme = f.read()
+        self.assertTrue(readme.startswith("before") and readme.endswith("after\n"))
+        self.assertIn("a/m4", readme)
+        self.assertNotIn("a/m0", readme)
+        self.assertEqual(self.run_it("--dry-run"), 0)  # also with a stored plan
+        self.assertEqual(self.run_it("--report-only"), 0)
+        self.assertEqual(self.run_it(), 0)  # nothing is paid for twice
+        self.assertGreater(self.run_it("--extra", "2=a/m0"), 0)  # named models go through every stage
+        with open(self.path("results", "r.json")) as f:
+            self.assertEqual({r["model"]: r for r in json.load(f)["models"]}["a/m0"]["judged_passages"], 12)
+
+    def test_the_budget_stops_new_calls(self):
+        self.assertLess(self.run_it("--budget", "0.02"), 20 + q.bench.WORKERS)
 
 
 if __name__ == "__main__":

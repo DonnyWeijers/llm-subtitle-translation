@@ -1,12 +1,7 @@
-#!/usr/bin/env python3
-"""Subtitle translation benchmark, phase 2: blind LLM judges.
+"""Blind LLM judges for quarterly.py.
 
-  OPENROUTER_KEY=... RUN=bench1 MODELS="openai/gpt-6-luna,google/gemini-3.7-flash,human" python3 judge.py
-
-Each judge sees the English passage (numbered lines) and ONE Dutch version (a model's, or the human subtitle for the
-same time window: "human" = the anchor), never which one it is. Rubric scores 0-100 (accuracy, fluency, subtitle
-style, overall) + up to 5 worst errors. Two judges from different families (Anthropic, OpenAI), so no judge rates
-"its own" candidates alone; jobs run in a shuffled order. Results: out/<RUN>/judge.json and judge-summary.json.
+A judge sees the English passage (numbered lines) and ONE Dutch version, a model's or the human subtitle ("human", the
+anchor), never which one it is. It scores accuracy, fluency, style and overall 0-100 and lists at most 5 errors.
 """
 import json
 import os
@@ -16,11 +11,8 @@ import time
 
 import bench
 
-RUN = os.environ.get("RUN", "bench1")
-DIR = os.path.join(os.environ.get("OUT", "out"), RUN)
-JUDGES = os.environ.get("JUDGES", "anthropic/claude-sonnet-5.5,openai/gpt-6-sol").split(",")
-THIRD = os.environ.get("THIRD_JUDGE", "x-ai/grok-4.7")  # quarterly.py: from a maker without a model in the race
-MODELS = os.environ.get("MODELS", "human").split(",")
+JUDGES = ["anthropic/claude-sonnet-5.5", "openai/gpt-6-sol"]  # of October 2026: keep them, or runs don't compare
+THIRD = "x-ai/grok-4.7"  # from a maker without a model in the race
 RUBRIC = """You are a senior Dutch subtitle editor reviewing a Dutch subtitle for a TV series, against the English
 original. The Dutch may be made by a human subtitler or by software; judge only the result.
 
@@ -39,21 +31,20 @@ Answer ONLY with JSON: {"accuracy": n, "fluency": n, "style": n, "overall": n,
 
 
 def call(judge, prompt):
-    body = {"model": judge, "usage": {"include": True}, "temperature": 0, "max_tokens": 8000,  # see bench.translate
+    body = {"model": judge, "usage": {"include": True}, "temperature": 0, "max_tokens": 8000,
             "messages": [{"role": "system", "content": RUBRIC}, {"role": "user", "content": prompt}]}
     if not judge.startswith("anthropic/"):
         body["reasoning"] = {"effort": "low"}  # keep the judge's own thinking (cost) small
-    err = None
+    error, usd = None, 0.0
     for attempt in range(3):
         try:
-            r = bench.openrouter(body, timeout=300)
-            text = r["choices"][0]["message"]["content"] or ""
-            m = re.search(r"\{.*\}", text, re.S)
-            return json.loads(m.group(0)), float((r.get("usage") or {}).get("cost") or 0)
+            text, cost = bench.openrouter(body, timeout=300)
+            usd += cost
+            return json.loads(re.search(r"\{.*\}", text, re.S).group(0)), usd
         except Exception as e:  # noqa: BLE001
-            err = str(e)[:150]
+            error = str(e)[:150]
             time.sleep(10 * (attempt + 1))
-    return {"error": err}, 0.0
+    return {"error": error}, usd
 
 
 def run(folder, segs, models, judges, stop=lambda: False):
@@ -95,28 +86,3 @@ def run(folder, segs, models, judges, stop=lambda: False):
         print(json.dumps({k: r.get(k) for k in ("judge", "model", "segment", "overall", "usd", "error")}), flush=True)
         bench.write_json(path, out, indent=1)
     return out
-
-
-def main():
-    with open(os.path.join(DIR, "testset.json")) as f:
-        segs = json.load(f)
-    out = run(DIR, segs, MODELS, JUDGES)
-    summ = {}
-    for m in MODELS:
-        rs = [r for r in out if r["model"] == m and isinstance(r.get("overall"), (int, float))]
-        if not rs:
-            continue
-        per_judge = {j: round(sum(r["overall"] for r in rs if r["judge"] == j)
-                              / max(1, sum(1 for r in rs if r["judge"] == j)), 1) for j in JUDGES}
-        summ[m] = {"overall": round(sum(r["overall"] for r in rs) / len(rs), 1), "per_judge": per_judge,
-                   "accuracy": round(sum(r.get("accuracy", 0) for r in rs) / len(rs), 1),
-                   "fluency": round(sum(r.get("fluency", 0) for r in rs) / len(rs), 1),
-                   "style": round(sum(r.get("style", 0) for r in rs) / len(rs), 1),
-                   "min_segment": min(r["overall"] for r in rs), "n": len(rs)}
-    summ["_cost_usd"] = round(sum(r["usd"] for r in out), 3)
-    json.dump(summ, open(os.path.join(DIR, "judge-summary.json"), "w"), indent=1)
-    print("SUMMARY " + json.dumps(summ), flush=True)
-
-
-if __name__ == "__main__":
-    main()

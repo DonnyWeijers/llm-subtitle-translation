@@ -1,20 +1,7 @@
-#!/usr/bin/env python3
-"""Subtitle translation benchmark, phase 1: translate the same passages with every model and measure them.
+"""One model on one passage: the test set, the call, chrF and the files. quarterly.py runs the benchmark.
 
-  OPENROUTER_KEY=... PAIRS=./pairs RUN=bench1 python3 bench.py
-
-Test set: PAIRS holds episodes that have an English subtitle AND a human Dutch one: <name>.en.srt + <name>.nl.srt.
-From each of N_EP episodes, two LINES-line English passages (at 30 % and 70 %) are translated the way Bazarr does it
-(its system instruction + a JSON list of lines, one call). Per model and passage it stores the lines and:
-  chrF   character n-gram F-score vs the human Dutch lines in the same time window (the usual MT metric; "copy" =
-         the English itself = the floor)
-  cost   exact, from OpenRouter (usage.cost, USD), scaled to EUR per average episode (EP_CHARS Dutch characters)
-  speed  seconds per call; errors: missing lines, unparsable JSON, lines left in English, lines > 50 characters
-Output: out/<RUN>/ (one JSON per model and passage, testset.json, summary.json). Phase 2 (judge.py) reads it.
-Model names are OpenRouter ids; "<model>#nothink" turns thinking off, "<model>@<effort>" sets the reasoning effort,
-"<model>+<name>" uses another prompt from PROMPTS.
-Use a key with its own monthly cap for benchmarks, so a run can't eat the production budget.
-quarterly.py runs the whole benchmark (candidates, screening, judges, report) on top of this file and judge.py.
+A model is an OpenRouter id, "<model>@<effort>" sets the reasoning effort and "<model>+<name>" uses another prompt from
+PROMPTS. Every model gets the request the service sends: its prompt and a JSON list of 100 lines.
 """
 import concurrent.futures as cf
 import glob
@@ -23,22 +10,20 @@ import os
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections import Counter
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "subtrans"))
-import subtrans  # noqa: E402  the service's own prompt, so the benchmark tests what runs
+import subtrans  # noqa: E402  the service's own prompt, parser and call, so the benchmark tests what runs
 
-N_EP, LINES, STARTS = int(os.environ.get("N_EP", 4)), 100, (0.3, 0.7)  # two 100-line passages per episode
-EUR_PER_USD, EP_CHARS = 0.86, 26000
-RUN = os.environ.get("RUN", time.strftime("%Y%m%d-%H%M"))
-OUT = os.path.join(os.environ.get("OUT", "out"), RUN)
-PAIRS = os.environ.get("PAIRS", "pairs")
+LINES, STARTS = 100, (0.3, 0.7)  # two 100-line passages per episode
+EP_CHARS = 26000  # an average episode, in Dutch characters
+WORKERS = int(os.environ.get("WORKERS", 6))
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", subtrans.MAX_TOKENS))  # lower both for dear models on a small balance
 
 
 def read_key():
-    """OPENROUTER_KEY, or the content of the file OPENROUTER_KEY_FILE points to."""
+    """OPENROUTER_KEY, or the content of the file OPENROUTER_KEY_FILE points to. Give the benchmark a key with its own
+    monthly cap, so a run can't eat the production budget."""
     if os.environ.get("OPENROUTER_KEY_FILE"):
         with open(os.environ["OPENROUTER_KEY_FILE"]) as f:
             return f.read().strip()
@@ -46,16 +31,6 @@ def read_key():
 
 
 OR_KEY = read_key()
-MODELS = os.environ.get("MODELS", ",".join([
-    "google/gemini-3.8-flash", "google/gemini-3.7-flash", "google/gemini-3.5-flash-lite",
-    "deepseek/deepseek-v4-flash", "deepseek/deepseek-v4.1-flash", "openai/gpt-6-luna",
-    "mistralai/mistral-small-2603", "google/gemma-4-31b-it", "qwen/qwen3.6-flash",
-    "meta-llama/llama-3.3-70b-instruct", "z-ai/glm-5.3-flash", "openai/gpt-5-mini",
-    "anthropic/claude-haiku-4.5", "deepseek/deepseek-v4-flash#nothink",
-    "deepseek/deepseek-v4.1-flash#nothink"])).split(",")
-REASONING = {"openai/gpt-6-luna", "openai/gpt-5-mini", "z-ai/glm-5.3-flash"}  # run with the lowest reasoning effort
-WORKERS = int(os.environ.get("WORKERS", 6))  # 1 for :free models (rate limits)
-MAX_TOKENS = int(os.environ.get("MAX_TOKENS", 24000))  # lower it, and WORKERS, for expensive models on a small balance
 PROMPTS = {"": subtrans.INSTRUCTION.format(lang="Dutch"), **{k: v.format(lang="Dutch") for k, v in {
     # "<model>+tv": the same model with this prompt instead of the service's
     "tv": """You are a professional subtitler who translates television subtitles to {lang}.
@@ -78,12 +53,13 @@ Language:
 - Be concise: leave out filler words, and keep each row under about 42 characters.
 - Keep names, and keep terms the same throughout. Leave nothing in the source language that has a {lang} word.
 """}.items()}}
-EN_WORDS = set("the you and is are to of what that this it i'm don't we he she they have not with for was your".split())
 
 
 def parse_srt(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
     out = []
-    for b in re.split(r"\n\s*\n", open(path, encoding="utf-8", errors="replace").read().strip()):
+    for b in re.split(r"\n\s*\n", text.strip()):
         parts = b.splitlines()
         idx = next((i for i, p in enumerate(parts[:3]) if "-->" in p), None)
         if idx is None:
@@ -93,9 +69,9 @@ def parse_srt(path):
             continue
         g = [int(x) for x in m.groups()]
         start, end = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000, g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000
-        text = re.sub(r"<[^>]+>|\{[^}]+\}", "", "\n".join(parts[idx + 1:])).strip()
-        if text:
-            out.append((start, end, text))
+        line = re.sub(r"<[^>]+>|\{[^}]+\}", "", "\n".join(parts[idx + 1:])).strip()
+        if line:
+            out.append((start, end, line))
     return out
 
 
@@ -112,9 +88,10 @@ def chrf(hyp, ref, n=6, beta=2.0):
     return 100 * (1 + beta ** 2) * p * r / (beta ** 2 * p + r) if p + r else 0.0
 
 
-def test_set():
-    picked, episodes = [], 0
-    for en in sorted(glob.glob(os.path.join(PAIRS, "*.en.srt"))):
+def pairs_with_dutch(folder):
+    """Two passages from every episode with <name>.en.srt and a human <name>.nl.srt."""
+    picked = []
+    for en in sorted(glob.glob(os.path.join(folder, "*.en.srt"))):
         nl = en[:-len(".en.srt")] + ".nl.srt"
         if not os.path.exists(nl):
             continue
@@ -132,26 +109,8 @@ def test_set():
                              "ref": "\n".join(ref)})
         if len(segs) < len(STARTS):
             continue
-        for s in segs:
-            picked.append({"id": len(picked), **s})
-        episodes += 1
-        if episodes == N_EP:
-            break
-    if not picked:
-        raise SystemExit(f"no usable <name>.en.srt + <name>.nl.srt pairs in {PAIRS}")
+        picked += segs
     return picked
-
-
-def http_json(url, body, headers, timeout=600):
-    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", **headers})
-    try:
-        r = json.load(urllib.request.urlopen(req, timeout=timeout))
-    except urllib.error.HTTPError as e:  # the reason is in the body
-        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from None
-    if ((r.get("choices") or [{}])[0] or {}).get("finish_reason") == "length":
-        raise RuntimeError("the answer reached max_tokens")
-    return r
 
 
 def openrouter(body, timeout=600, waits=(20, 40, 60, 90)):
@@ -159,56 +118,29 @@ def openrouter(body, timeout=600, waits=(20, 40, 60, 90)):
     then wait and try again. Other errors, a used-up balance or cap included, go to the caller."""
     for wait in (*waits, None):
         try:
-            return http_json("https://openrouter.ai/api/v1/chat/completions", body,
-                             {"Authorization": f"Bearer {OR_KEY}"}, timeout)
+            r = subtrans.post(body, OR_KEY, timeout)
+            break
         except RuntimeError as e:
             if wait is None or "in-flight" not in str(e):
                 raise
             time.sleep(wait)
-
-
-def parse_lines(text, n):
-    m = re.search(r"\[.*\]", text or "", re.S)
-    try:
-        items = json.loads(m.group(0)) if m else []
-    except ValueError:
-        return [""] * n, False
-    by = {str(i.get("index")): i.get("content", "") for i in items if isinstance(i, dict)}
-    return [by.get(str(k), "") or "" for k in range(n)], True
+    if r["choices"][0].get("finish_reason") == "length":
+        raise RuntimeError("the answer reached max_tokens")
+    return r["choices"][0]["message"].get("content") or "", float((r.get("usage") or {}).get("cost") or 0)
 
 
 def translate(model, lines):
-    batch = json.dumps([{"index": str(i), "content": t} for i, t in enumerate(lines)], ensure_ascii=False)
+    """-> (lines, usd); a line the model left out is empty."""
     model, _, prompt = model.partition("+")
-    nothink = model.endswith("#nothink")
-    name, _, effort = model.replace("#nothink", "").partition("@")
-    # OpenRouter holds the price of max_tokens for every running call (without it: the model's maximum, up to a dollar),
-    # and answers 402 when the balance or the key's cap doesn't cover that. 100 lines need about 4,000 tokens
+    name, _, effort = model.partition("@")
+    batch = json.dumps([{"index": str(i), "content": t} for i, t in enumerate(lines)], ensure_ascii=False)
     body = {"model": name, "usage": {"include": True}, "max_tokens": MAX_TOKENS,
             "messages": [{"role": "system", "content": PROMPTS[prompt]}, {"role": "user", "content": batch}]}
-    if nothink:
-        body["reasoning"] = {"enabled": False}
-    elif effort:
+    if effort:
         body["reasoning"] = {"effort": effort}
-    elif name in REASONING:
-        body["reasoning"] = {"effort": "low"}
-    r = openrouter(body)
-    if "error" in r:
-        raise RuntimeError(str(r["error"])[:200])
-    u = r.get("usage", {})
-    text = r["choices"][0]["message"].get("content") or ""
-    think = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
-    out, ok = parse_lines(text, len(lines))
-    return out, ok, {"tokens_in": u.get("prompt_tokens", 0), "tokens_out": u.get("completion_tokens", 0),
-                     "tokens_thinking": think, "usd": float(u.get("cost") or 0)}
-
-
-def english_left(src, out):
-    """Lines that still read as English: 3+ common English words, or 2+ and identical to the source."""
-    def words(x):
-        return set(re.findall(r"[a-z']+", x.lower())) & EN_WORDS
-    return sum(1 for s, x in zip(src, out)
-               if x and (len(words(x)) >= 3 or (len(words(x)) >= 2 and x.strip().lower() == s.strip().lower())))
+    text, usd = openrouter(body)
+    got = subtrans.parse(text, [str(i) for i in range(len(lines))])
+    return [got.get(str(i), "") for i in range(len(lines))], usd
 
 
 def result_file(out, model, passage):
@@ -234,70 +166,25 @@ def in_parallel(fn, jobs, workers):
             pool.shutdown(wait=False, cancel_futures=True)
 
 
-def run_one(model, ep):
-    best = None
-    tries = 4 if ":free" in model else 2  # free models: rate limits (429) -> wait and retry
-    for attempt in range(tries):  # retry on an error or unparsable answer, like Bazarr's retries
-        if attempt and best and best.get("error"):
-            time.sleep(30 * attempt if ":free" in model else 5)
-        t0 = time.time()
+def run_one(folder, model, passage):
+    """Translate one passage and store the result. One retry on an error or an answer without lines, like the service."""
+    usd = 0.0
+    for attempt in range(2):
+        t0, error = time.time(), None
         try:
-            out, ok, use = translate(model, ep["src"])
-            err = None
+            lines, cost = translate(model, passage["src"])
+            usd += cost  # a retry costs too
         except Exception as e:  # noqa: BLE001
-            out, ok, use, err = [""] * len(ep["src"]), False, {"usd": 0.0}, str(e)[:200]
-        res = {"model": model, "episode": ep["id"], "title": ep["title"], "seconds": round(time.time() - t0, 1),
-               "parsed": ok, "error": err, "attempt": attempt + 1, **use, "lines": out}
-        if best:
-            res["usd"] += best["usd"]  # a retry costs too
-        best = res
-        if ok and not err:
+            lines, error = [""] * len(passage["src"]), str(e)[:200]
+        if any(lines):
             break
-    hyp = "\n".join(best["lines"])
-    best.update({
-        "chrF": round(chrf(hyp, ep["ref"]), 2) if ep.get("ref") else None,  # None: no human subtitle for this passage
-        "missing": sum(1 for x in best["lines"] if not x.strip()),
-        "english_left": english_left(ep["src"], best["lines"]),
-        "too_long": sum(1 for x in best["lines"] for ln in x.splitlines() if len(ln) > 50),
-        "out_chars": len(hyp.replace("\n", "")),
-    })
-    if not best["error"]:  # a failed call is not a result: a rerun tries it again
-        write_json(result_file(OUT, model, ep["id"]), best)
-    return best
-
-
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    # TESTSET=<earlier run>: the same passages as that run, so new models compare with its summary
-    eps = json.load(open(os.path.join(os.path.dirname(OUT), os.environ["TESTSET"], "testset.json"))) \
-        if os.environ.get("TESTSET") else test_set()
-    json.dump(eps, open(os.path.join(OUT, "testset.json"), "w"), ensure_ascii=False)
-    for e in eps:  # floor: the English itself
-        with open(os.path.join(OUT, f"copy__{e['id']}.json"), "w") as f:
-            json.dump({"model": "copy", "episode": e["id"], "chrF": round(chrf("\n".join(e["src"]), e["ref"]), 2),
-                       "lines": e["src"], "usd": 0}, f, ensure_ascii=False)
-    jobs = [(m, e) for m in MODELS for e in eps]
-    results = []
-    with cf.ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for res in pool.map(lambda me: run_one(*me), jobs):
-            results.append(res)
-            print(json.dumps({k: res[k] for k in ("model", "episode", "chrF", "usd", "seconds", "missing",
-                                                     "english_left", "parsed", "error")}), flush=True)
-    summary = {}
-    for m in MODELS:
-        rs = [r for r in results if r["model"] == m]
-        chars = sum(r["out_chars"] for r in rs) or 1
-        usd = sum(r["usd"] for r in rs)
-        summary[m] = {"chrF": round(sum(r["chrF"] for r in rs) / len(rs), 2),
-                      "eur_per_episode": round(usd * EUR_PER_USD / chars * EP_CHARS, 4),
-                      "sec_per_100_lines": round(sum(r["seconds"] for r in rs) / len(rs), 1),
-                      "missing": sum(r["missing"] for r in rs), "english_left": sum(r["english_left"] for r in rs),
-                      "too_long": sum(r["too_long"] for r in rs), "failed_calls": sum(1 for r in rs if not r["parsed"]),
-                      "thinking_tokens": sum(r.get("tokens_thinking", 0) for r in rs),
-                      "usd_spent": round(usd, 4)}
-    json.dump(summary, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
-    print("SUMMARY " + json.dumps(summary), flush=True)
-
-
-if __name__ == "__main__":
-    main()
+        if attempt == 0:
+            time.sleep(5)
+    text = "\n".join(lines)
+    res = {"model": model, "episode": passage["id"], "title": passage["title"], "seconds": round(time.time() - t0, 1),
+           "error": error, "usd": usd, "lines": lines, "missing": sum(1 for x in lines if not x.strip()),
+           "chrF": round(chrf(text, passage["ref"]), 2) if passage.get("ref") else None,  # None: no human Dutch
+           "out_chars": len(text.replace("\n", ""))}
+    if not error:  # a failed call is not a result: a rerun tries it again
+        write_json(result_file(folder, model, passage["id"]), res)
+    return res
