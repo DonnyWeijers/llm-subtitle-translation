@@ -119,6 +119,34 @@ class Retries(unittest.TestCase):
         left, entry = self.translate(lambda model, effort: 12 if effort == "low" else 60)
         self.assertEqual((left, entry["weak"]), (12, True))
 
+    def test_a_retry_that_errors_keeps_the_translation(self):
+        def fake(model, system, user, extra=None, timeout=600):
+            batch = json.loads(user)
+            self.asked = getattr(self, "asked", 0) + 1
+            if self.asked > 3:
+                raise RuntimeError("HTTP 402")
+            return json.dumps([{**b, "content": b["content"] if i < 12 else dutch(b["content"])} for i, b in enumerate(batch)]), 0.001
+        with tempfile.TemporaryDirectory() as data, mock.patch.multiple(subtrans, DATA=data, JUDGE_RATE=0, openrouter=fake), \
+                mock.patch.object(subtrans.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            out = subtrans.handle_translate({"title": "x", "lines": [{"position": i, "line": t} for i, t in enumerate(self.EN)]})
+            self.assertTrue(subtrans.load("state.json", {})["x"]["weak"])
+        self.assertEqual(len(out), 300)
+
+
+class Stats(unittest.TestCase):
+    def test_counts_failed_starts_of_both_steps_and_skips_a_broken_line(self):
+        now = subtrans.now()
+        first = {"failed": ["shifted"], "checks": {}}
+        state = {"a": {"start": 1, "step1": first}, "b": {"start": 2, "step2": first}, "c": {"start": 2}}
+        with tempfile.TemporaryDirectory() as data, mock.patch.multiple(subtrans, DATA=data, balance=lambda: {}):
+            subtrans.save("state.json", {k: {"title": k, "tier": 1, "at": now, "checks": {}, **v} for k, v in state.items()})
+            subtrans.log_cost("translate", "m", 1.0, "a")
+            with open(os.path.join(data, "costs.jsonl"), "a") as f:
+                f.write('{"t": "20')
+            s = subtrans.stats()
+        self.assertEqual((s["luna_checks"]["checked"], s["luna_checks"]["failed"]), (3, 2))
+        self.assertEqual(s["eur_month"], round(subtrans.EUR_PER_USD, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
