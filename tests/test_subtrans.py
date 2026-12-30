@@ -2,9 +2,14 @@
 
   python3 -m unittest discover tests
 """
+import contextlib
+import io
+import json
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "subtrans"))
 import subtrans  # noqa: E402
@@ -56,6 +61,63 @@ class Checks(unittest.TestCase):
         res, failed = subtrans.checks(LINES, tr, "Japanese", whisper=True)
         self.assertNotIn("shifted", failed)
         self.assertGreater(res["shifted"], subtrans.LIMITS["shifted"])
+
+
+class Retries(unittest.TestCase):
+    """handle_translate with faked model calls: no network, no cost."""
+    EN = [f"Line {i}: " + "word " * (2 + (i * 7) % 11) for i in range(300)]
+
+    def translate(self, english_left):
+        """english_left(model, effort) = how many lines of the first batch that call leaves in English."""
+        def fake(model, system, user, extra=None, timeout=600):
+            batch = json.loads(user)
+            n = english_left(model, ((extra or {}).get("reasoning") or {}).get("effort")) if batch[0]["index"] == "0" else 0
+            return json.dumps([{"index": b["index"], "content": b["content"] if i < n else dutch(b["content"])}
+                               for i, b in enumerate(batch)]), 0.001
+        with tempfile.TemporaryDirectory() as data, mock.patch.multiple(
+                subtrans, DATA=data, JUDGE_RATE=0, openrouter=fake), contextlib.redirect_stdout(io.StringIO()):
+            out = subtrans.handle_translate({"title": "x", "targetLanguage": "nl", "lines": [
+                {"position": i, "line": t} for i, t in enumerate(self.EN)]})
+            entry = subtrans.load("state.json", {})["x"]
+        return sum(1 for o in out if o["line"] == self.EN[o["position"]].strip() or o["line"] == self.EN[o["position"]]), entry
+
+    def test_a_clean_retry_replaces_the_failed_batch(self):
+        left, entry = self.translate(lambda model, effort: 12 if effort == "low" else 0)
+        self.assertEqual((left, entry["weak"]), (0, False))
+        self.assertEqual(len(entry["step1"]["redo"]), 1)
+
+    def test_starts_with_the_better_model_until_the_months_budget_is_spent(self):
+        seen = []
+
+        def cost_so_far(usd):
+            seen.clear()
+
+            def fake(model, system, user, extra=None, timeout=600):
+                seen.append(model)
+                return json.dumps([{**b, "content": dutch(b["content"])} for b in json.loads(user)]), 0.1
+            with tempfile.TemporaryDirectory() as data, mock.patch.multiple(
+                    subtrans, DATA=data, JUDGE_RATE=0, openrouter=fake, BEST_FIRST_EUR=2.0), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with open(os.path.join(data, "costs.jsonl"), "w") as f:
+                    f.write(json.dumps({"t": "2020-01-01T00:00:00", "usd": 99}) + "\n")  # another month doesn't count
+                subtrans.log_cost("translate", "m", usd, "earlier")
+                req = {"title": "x", "lines": [{"position": i, "line": t} for i, t in enumerate(self.EN[:100])]}
+                subtrans.handle_translate({**req, "targetLanguage": "nl"})
+                subtrans.handle_translate({**req, "targetLanguage": "ja"})
+            return list(seen)
+        self.assertEqual(cost_so_far(1.0)[0], subtrans.TIERS[2])
+        self.assertEqual(cost_so_far(1.0)[1], subtrans.TIERS[1])  # Japanese is not in the benchmark
+        self.assertEqual(cost_so_far(2.5)[0], subtrans.TIERS[1])
+
+    def test_a_failed_start_at_step_2_is_repaired_by_step_1(self):
+        with mock.patch.object(subtrans, "BEST_FIRST_EUR", 2.0):
+            left, entry = self.translate(lambda model, effort: 12 if model == subtrans.TIERS[2] else 0)
+        self.assertEqual((left, entry["weak"], entry["start"], entry["step1"]), (0, False, 2, None))
+        self.assertEqual([r["model"] for r in entry["step2"]["redo"]], [subtrans.TIERS[2], subtrans.TIERS[1]])
+
+    def test_a_worse_retry_never_replaces_a_better_translation(self):
+        left, entry = self.translate(lambda model, effort: 12 if effort == "low" else 60)
+        self.assertEqual((left, entry["weak"]), (12, True))
 
 
 if __name__ == "__main__":

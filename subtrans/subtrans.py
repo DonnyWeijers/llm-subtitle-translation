@@ -38,7 +38,11 @@ def key():
     """Read on every call, so a rotated key works without a restart. Mount the key's folder, not the file: a
     replaced file is a new inode that a single-file bind mount never sees."""
     return open(KEY_FILE).read().strip()
-TIERS = {1: os.environ.get("TIER1", "openai/gpt-6-luna"), 2: os.environ.get("TIER2", "google/gemini-3.7-flash")}
+TIERS = {1: os.environ.get("TIER1", "openai/gpt-6-luna"), 2: os.environ.get("TIER2", "openai/gpt-6.2-sol")}
+# Quality first within a budget: a file starts at step 2 (the better model) until this month's calls have cost this much,
+# then at step 1 until the month ends. 0 = always start at step 1. It is a target: a file that has started is finished,
+# and failing batches may still go to step 2. The hard limit is the monthly cap of the OpenRouter key.
+BEST_FIRST_EUR = float(os.environ.get("BEST_FIRST_EUR", 0))
 JUDGE = os.environ.get("JUDGE", "anthropic/claude-sonnet-5.5")
 THRESHOLD = int(os.environ.get("THRESHOLD", 72))
 JUDGE_RATE = float(os.environ.get("JUDGE_RATE", 0.2))  # spot check: 1 in 5 translations
@@ -51,7 +55,10 @@ LIMITS = {"missing": 0.02, "untranslated": 0.03, "odd_length": 0.03, "shifted": 
 # Transcript sources: file names in $DATA/whisper_sources.json (optional, a JSON list written by whatever made them)
 WHISPER_JA_LIMITS = {"shifted": None}
 BATCH = 100
-REASONING = {"openai/gpt-6-luna": {"effort": "low"}}  # as benchmarked
+# as benchmarked
+REASONING = {m: {"effort": "low"} for m in ("openai/gpt-6-luna", "openai/gpt-6.1-terra", "openai/gpt-6.2-sol",
+                                            "openai/gpt-6.3-astra", "anthropic/claude-sonnet-5.6", "google/gemini-3.8-flash")}
+MAX_TOKENS = 24000  # OpenRouter reserves credit for this much per running call; 100 lines need about 4,000
 # retries of failing batches before step 2 (measured per 100 lines: Luna low $0.00085, medium $0.0012, high $0.0017,
 # xhigh $0.0027, Gemini 3.7 Flash $0.011). Luna's shifts are random (high shifted a batch that low/medium/xhigh did
 # not), so another Luna pass usually comes out clean; more effort is no guarantee
@@ -122,7 +129,7 @@ def log_cost(kind, model, usd, title, extra=None):
 
 
 def openrouter(model, system, user, extra=None, timeout=600):
-    body = {"model": model, "usage": {"include": True},
+    body = {"model": model, "usage": {"include": True}, "max_tokens": MAX_TOKENS,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}], **(extra or {})}
     req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions", data=json.dumps(body).encode(),
                                  method="POST", headers={"Content-Type": "application/json",
@@ -142,6 +149,24 @@ def parse(text, wanted):
         items = []
     got = {str(i.get("index")): (i.get("content") or "").strip() for i in items if isinstance(i, dict)}
     return {k: got[k] for k in wanted if got.get(k)}
+
+
+def month_eur():
+    """What this calendar month's calls have cost so far, judge included."""
+    month, usd = dt.date.today().strftime("%Y-%m"), 0.0
+    try:
+        with open(os.path.join(DATA, "costs.jsonl")) as f:
+            for line in f:
+                if f'"t": "{month}' in line:
+                    usd += json.loads(line)["usd"]
+    except OSError:
+        pass
+    return usd * EUR_PER_USD
+
+
+def start_step(lang):
+    """The benchmark is Dutch, so other languages always start at step 1."""
+    return 2 if BEST_FIRST_EUR and lang == "Dutch" and month_eur() < BEST_FIRST_EUR else 1
 
 
 def translate_batch(batch, tier, lang, title, effort=None):
@@ -240,42 +265,54 @@ def handle_translate(req):
     # state is kept per translated file; without a path, per title and language, so two languages don't share one entry
     path = req.get("translatedSubtitlePath") or (title if lang == "Dutch" else f"{title} [{lang}]")
     state = load("state.json", {})
-    tier = int((state.get(path) or {}).get("next_tier") or 1)
+    tier = start = int((state.get(path) or {}).get("next_tier") or start_step(lang))
     # the source subtitle's file name comes after " · " in the title Bazarr sends
     whisper = title.split(" · ")[-1] in load("whisper_sources.json", [])
     t0 = time.time()
     translated, usd, models = translate_all(lines, tier, lang, title)
     check, failed = checks(lines, translated, lang, whisper)
     first = None
-    if failed and tier == 1:  # fix it straight away: a broken translation should not wait for anything
-        first = {"model": TIERS[1], "checks": check, "failed": failed, "redo": []}
+    if failed:  # fix it straight away: a broken translation should not wait for anything
+        first = {"model": TIERS[start], "checks": check, "failed": failed, "redo": []}
         # a shift or a skipped stretch usually sits in one or two batches, so only the batches that fail the checks on
-        # their own are redone: first Luna at each RETRY_EFFORTS (its shifts are random), then Gemini (step 2) for what still
+        # their own are redone: first Luna at each RETRY_EFFORTS (its shifts are random), then step 2 for what still
         # fails; the whole file is checked after each pass, and only if it still fails is the whole file redone with
-        # Gemini
+        # the step that didn't start. A file that started at step 2 gets one more try there first, then Luna
+        def faults(part, tr):
+            """How far a translation is over the limits, all checks together; 0 = passes."""
+            res, bad = checks(part, tr, lang, whisper)
+            return sum(res[k] / LIMITS[k] for k in bad)
+
         def bad_batches():
             return [b for b in (lines[i:i + BATCH] for i in range(0, len(lines), BATCH)) if checks(b, translated, lang, whisper)[1]]
-        for step, effort in [(1, e) for e in RETRY_EFFORTS if e] + [(2, None)]:
+        cheap = [(1, e) for e in RETRY_EFFORTS if e]
+        for step, effort in cheap + [(2, None)] if start == 1 else [(2, None)] + cheap:
             bad = bad_batches()
             if not failed or not bad:
                 break
             print(f"{now()} {title}: {failed} {check}, redo {len(bad)} of {-(-len(lines) // BATCH)} batches with "
                   f"{TIERS[step]}{' ' + effort if effort else ''}", flush=True)
             fixed, usd2, models2 = translate_all([x for b in bad for x in b], step, lang, title, effort)
-            translated.update(fixed)
+            # a retry can come out worse than what it replaces: keep, per batch, the version that fails less
+            for b in bad:
+                new = {p: fixed.get(p) or translated.get(p, "") for p, _ in b}
+                if faults(b, new) <= faults(b, translated):
+                    translated.update({p: v for p, v in new.items() if v})
             usd += usd2
             models |= models2
             tier = step
             check, failed = checks(lines, translated, lang, whisper)
             first["redo"].append({"model": TIERS[step], "effort": effort, "batches": len(bad), "failed": failed})
         if failed:
-            print(f"{now()} {title}: still {failed} {check}, step 2 whole file", flush=True)
-            tier = 2
-            translated, usd2, models2 = translate_all(lines, tier, lang, title)
+            print(f"{now()} {title}: still {failed} {check}, step {3 - start} whole file", flush=True)
+            tier = 3 - start
+            whole, usd2, models2 = translate_all(lines, tier, lang, title)
+            if faults(lines, whole) <= faults(lines, translated):
+                translated = whole
             usd += usd2
             models |= models2
             check, failed = checks(lines, translated, lang, whisper)
-            first["redo"].append({"model": TIERS[2], "effort": None, "batches": "all", "failed": failed})
+            first["redo"].append({"model": TIERS[tier], "effort": None, "batches": "all", "failed": failed})
     missing = len(lines) - len(translated)
     # the judge rubric is for Dutch; other target languages only get the free checks
     score, judge_usd = (judge(lines, translated, title) if lang == "Dutch" and random.random() < JUDGE_RATE
@@ -284,7 +321,8 @@ def handle_translate(req):
     weak = bool(failed)
     entry = {"title": title, "lang": lang, "tier": tier, "model": TIERS[tier], "models_used": sorted(models),
              "lines": len(lines), "missing": missing, "whisper_source": whisper, "checks": check,
-             "failed_checks": failed, "step1": first,
+             "failed_checks": failed, "start": start, "step1": first if start == 1 else None,
+             "step2": first if start == 2 else None,
              "score": overall, "accuracy": score.get("accuracy"), "fluency": score.get("fluency"),
              "problems": (score.get("problems") or [])[:5], "weak": weak, "usd": round(usd, 5),
              "judge_usd": round(judge_usd, 5), "seconds": round(time.time() - t0), "at": now(),
@@ -320,7 +358,8 @@ def luna_checks(cur, days=30):
     """How often step 1 fails a free check, over translations of the last `days` days. Only
     entries made with the checks (they have "checks") that started at step 1; /test paths are left out by the caller."""
     since = (dt.datetime.now() - dt.timedelta(days=days)).isoformat(timespec="seconds")
-    runs = [e for e in cur if "checks" in e and e.get("at", "") >= since and (e.get("tier") == 1 or e.get("step1"))]
+    runs = [e for e in cur if "checks" in e and e.get("at", "") >= since and e.get("start", 1) == 1
+            and (e.get("tier") == 1 or e.get("step1"))]
     failed = [e for e in runs if e.get("step1")]
     by = {}
     for e in failed:
@@ -347,7 +386,8 @@ def stats():
     scored = [e["score"] for e in cur if e.get("score") is not None]
     by_tier = {f"step{t}": sum(1 for e in cur if e["tier"] == t) for t in TIERS}
     return {"eur_total": round(sum(c["usd"] for c in costs) * EUR_PER_USD, 3),
-            "eur_month": round(usd_month * EUR_PER_USD, 3),
+            "eur_month": round(usd_month * EUR_PER_USD, 3), "best_first_eur": BEST_FIRST_EUR,
+            "starts_at_step": start_step("Dutch"),
             "eur_month_judge": round(sum(c["usd"] for c in costs if c["t"].startswith(month) and c["kind"] == "judge")
                                      * EUR_PER_USD, 3),
             "translations": len(cur), "translations_month": sum(1 for e in cur if e["at"].startswith(month)),
@@ -355,7 +395,7 @@ def stats():
             "weak": sum(1 for e in cur if e.get("weak")),
             # translations into another language than Dutch carry it: " [JA]"
             "weak_after_step2": [e["title"].split(" · ")[0] + ("" if e.get("lang", "Dutch") == "Dutch" else
-                                 f" [{e['lang'][:2].upper()}]") for e in cur if e.get("weak") and e["tier"] == 2][:10],
+                                 f" [{e['lang'][:2].upper()}]") for e in cur if e.get("weak")][:10],
             "luna_checks": luna_checks(cur), "judged": len(scored), "judge_rate": JUDGE_RATE, "limits": LIMITS,
             "tiers": {f"step{t}": m for t, m in TIERS.items()}, "judge": JUDGE, "threshold": THRESHOLD,
             "openrouter": balance(), "updated": now()}

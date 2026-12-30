@@ -11,7 +11,8 @@ services:
       - TZ=Europe/Amsterdam
       - OPENROUTER_KEY_FILE=/run/secrets/openrouter/subtitles.key
       # - TIER1=openai/gpt-6-luna
-      # - TIER2=google/gemini-3.7-flash
+      # - TIER2=openai/gpt-6.2-sol
+      # - BEST_FIRST_EUR=2   # start with TIER2 until the month has cost this much, then with TIER1
       # - JUDGE=anthropic/claude-sonnet-5.5
       # - JUDGE_RATE=0.2
     volumes:

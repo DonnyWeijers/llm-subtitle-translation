@@ -4,15 +4,18 @@ direction: right
 bazarr: Bazarr
 subtrans: subtrans\n100-line batches
 step1: "Step 1: cheap model\nGPT-6 Luna"
+step2: "Step 2: better model\nGPT-6.2 Sol"
 checks: Free checks {shape: diamond}
-redo: "Redo failing batches\nstep 1 at higher effort,\nthen step 2"
-whole: "Whole file with step 2\nGemini 3.7 Flash"
+redo: "Redo failing batches\nstep 1 at higher effort\nand step 2"
+whole: "Whole file with\nthe other step"
 done: Translated lines\nback to Bazarr
 judge: LLM judge\n100-line sample {class: opt}
 log: costs.jsonl\nstate.json {class: store}
 
 bazarr -> subtrans: lines of one subtitle
-subtrans -> step1
+subtrans -> step2: within the\nmonthly budget
+subtrans -> step1: after that
+step2 -> checks
 step1 -> checks
 checks -> done: pass
 checks -> redo: fail
