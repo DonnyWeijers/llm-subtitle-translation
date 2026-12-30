@@ -197,8 +197,7 @@ def third_score(judgements, model):
 
 def compare(judgements, model, base):
     """Mean difference with the model in use on the same passages, with a 95 % bootstrap interval. Judges of the
-    model's own maker don't count: in December 2026 GPT-6 Sol put GPT-6.1 Terra 6 points above GPT-6 Luna, where the
-    judge of another maker saw no difference. The third judge counts wherever it scored both."""
+    model's own maker don't count, as a precaution: a bias is possible, not shown. The third judge counts wherever it scored both."""
     by = {}
     for r in judgements:
         if r["model"] in (model, base) and isinstance(r.get("overall"), (int, float)) \

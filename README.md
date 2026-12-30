@@ -146,8 +146,9 @@ Bold: in use. `@low` is the reasoning effort, `+tv` another prompt (`PROMPTS` in
 2. **GPT-6 Luna stays step 1.** No cheap model comes near it: the best other one is 3.7 points lower.
 3. **Gemini 3.7 Flash, the old step 2, was no better than Luna** (−1.6, a tie) at 13 times the price, and OpenRouter stops
    serving it in January 2027. Gemini 3.8 Flash doesn't replace it: the third judge puts it below Luna.
-4. **A judge favours its own maker.** GPT-6 Sol put GPT-6.1 Terra 6.5 points above Luna, Claude Sonnet 5.5 only 0.4.
-   A judge therefore no longer counts for models of its own maker.
+4. **GPT-6.1 Terra is the runner-up, and the judges disagree about it.** With the `+tv` prompt GPT-6 Sol put it 6.5 points
+   above Luna and Grok 5.9, Claude Sonnet 5.5 only 0.4. Against GPT-6.2 Sol it is a tie (0.8 lower, −0.8 to 2.2) at half
+   the price. As a precaution a judge doesn't count for models of its own maker; this run doesn't prove such a bias.
 5. **8 passages were too few.** Terra led Luna by 5.4 points on the October passages and tied with it on the 7 new ones that were scored.
 6. **Intelligence rankings don't predict subtitles.** Claude Haiku 5.5 and DeepSeek V4.1 Flash 1214 have two to three times
    Luna's score on the Artificial Analysis index and end up 4 to 10 points below it here.
