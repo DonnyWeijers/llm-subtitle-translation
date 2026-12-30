@@ -11,24 +11,41 @@ From each of N_EP episodes, two LINES-line English passages (at 30 % and 70 %) a
   cost   exact, from OpenRouter (usage.cost, USD), scaled to EUR per average episode (EP_CHARS Dutch characters)
   speed  seconds per call; errors: missing lines, unparsable JSON, lines left in English, lines > 50 characters
 Output: out/<RUN>/ (one JSON per model and passage, testset.json, summary.json). Phase 2 (judge.py) reads it.
-Model names are OpenRouter ids; "<model>#nothink" turns thinking off, "<model>@<effort>" sets the reasoning effort.
+Model names are OpenRouter ids; "<model>#nothink" turns thinking off, "<model>@<effort>" sets the reasoning effort,
+"<model>+<name>" uses another prompt from PROMPTS.
 Use a key with its own monthly cap for benchmarks, so a run can't eat the production budget.
+quarterly.py runs the whole benchmark (candidates, screening, judges, report) on top of this file and judge.py.
 """
 import concurrent.futures as cf
 import glob
 import json
 import os
 import re
+import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "subtrans"))
+import subtrans  # noqa: E402  the service's own prompt, so the benchmark tests what runs
 
 N_EP, LINES, STARTS = int(os.environ.get("N_EP", 4)), 100, (0.3, 0.7)  # two 100-line passages per episode
 EUR_PER_USD, EP_CHARS = 0.86, 26000
 RUN = os.environ.get("RUN", time.strftime("%Y%m%d-%H%M"))
 OUT = os.path.join(os.environ.get("OUT", "out"), RUN)
 PAIRS = os.environ.get("PAIRS", "pairs")
-OR_KEY = os.environ.get("OPENROUTER_KEY", "")
+
+
+def read_key():
+    """OPENROUTER_KEY, or the content of the file OPENROUTER_KEY_FILE points to."""
+    if os.environ.get("OPENROUTER_KEY_FILE"):
+        with open(os.environ["OPENROUTER_KEY_FILE"]) as f:
+            return f.read().strip()
+    return os.environ.get("OPENROUTER_KEY", "")
+
+
+OR_KEY = read_key()
 MODELS = os.environ.get("MODELS", ",".join([
     "google/gemini-3.8-flash", "google/gemini-3.7-flash", "google/gemini-3.5-flash-lite",
     "deepseek/deepseek-v4-flash", "deepseek/deepseek-v4.1-flash", "openai/gpt-6-luna",
@@ -38,22 +55,29 @@ MODELS = os.environ.get("MODELS", ",".join([
     "deepseek/deepseek-v4.1-flash#nothink"])).split(",")
 REASONING = {"openai/gpt-6-luna", "openai/gpt-5-mini", "z-ai/glm-5.3-flash"}  # run with the lowest reasoning effort
 WORKERS = int(os.environ.get("WORKERS", 6))  # 1 for :free models (rate limits)
-INSTRUCTION = """You are an assistant that translates subtitles to Dutch.
-    You will receive the following JSON type:
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", 24000))  # lower it, and WORKERS, for expensive models on a small balance
+PROMPTS = {"": subtrans.INSTRUCTION.format(lang="Dutch"), **{k: v.format(lang="Dutch") for k, v in {
+    # "<model>+tv": the same model with this prompt instead of the service's
+    "tv": """You are a professional subtitler who translates television subtitles to {lang}.
 
-    class SubtitleObject(typing.TypedDict):
-        index: str
-        content: str
+You receive a JSON list of objects with "index" and "content": consecutive subtitle lines of one episode. Answer with
+ONLY a JSON list of the same objects, with "content" translated.
 
-    Request: list[SubtitleObject]
+Lines:
+- Exactly one object per input object, with the same index. Never merge, split, skip or reorder lines.
+- A sentence often runs over several lines. Keep each part on its own line: every line is on screen at the moment it
+  is spoken, so never move words to the line before or after.
+- Keep line breaks, tags and musical notes where they are.
 
-    The 'index' key is the index of the subtitle dialog.
-    The 'content' key is the dialog to be translated.
-
-    The indices must remain the same in the response as in the request.
-    Dialogs must be translated as they are without any changes.
-    If a line has a comma or multiple sentences, try to keep one line to about 40-50 characters.
-    """
+Language:
+- Read all lines first, so you know who speaks to whom, what "it" or "that" refers to and what the tone is.
+- Write natural spoken {lang}, as in professional subtitles on {lang} television. Translate what is meant: idioms,
+  jokes and swearing get a natural {lang} equivalent, never a literal one.
+- Use the informal form of address (Dutch: je/jij) unless the situation is formal, and keep it the same between the
+  same people.
+- Be concise: leave out filler words, and keep each row under about 42 characters.
+- Keep names, and keep terms the same throughout. Leave nothing in the source language that has a {lang} word.
+"""}.items()}}
 EN_WORDS = set("the you and is are to of what that this it i'm don't we he she they have not with for was your".split())
 
 
@@ -121,7 +145,26 @@ def test_set():
 def http_json(url, body, headers, timeout=600):
     req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode(), method="POST",
                                  headers={"Content-Type": "application/json", **headers})
-    return json.load(urllib.request.urlopen(req, timeout=timeout))
+    try:
+        r = json.load(urllib.request.urlopen(req, timeout=timeout))
+    except urllib.error.HTTPError as e:  # the reason is in the body
+        raise RuntimeError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from None
+    if ((r.get("choices") or [{}])[0] or {}).get("finish_reason") == "length":
+        raise RuntimeError("the answer reached max_tokens")
+    return r
+
+
+def openrouter(body, timeout=600, waits=(20, 40, 60, 90)):
+    """One call. Credit is reserved for running calls, so on a small balance a call can be refused until others are done:
+    then wait and try again. Other errors, a used-up balance or cap included, go to the caller."""
+    for wait in (*waits, None):
+        try:
+            return http_json("https://openrouter.ai/api/v1/chat/completions", body,
+                             {"Authorization": f"Bearer {OR_KEY}"}, timeout)
+        except RuntimeError as e:
+            if wait is None or "in-flight" not in str(e):
+                raise
+            time.sleep(wait)
 
 
 def parse_lines(text, n):
@@ -136,17 +179,20 @@ def parse_lines(text, n):
 
 def translate(model, lines):
     batch = json.dumps([{"index": str(i), "content": t} for i, t in enumerate(lines)], ensure_ascii=False)
+    model, _, prompt = model.partition("+")
     nothink = model.endswith("#nothink")
     name, _, effort = model.replace("#nothink", "").partition("@")
-    body = {"model": name, "usage": {"include": True},
-            "messages": [{"role": "system", "content": INSTRUCTION}, {"role": "user", "content": batch}]}
+    # OpenRouter holds the price of max_tokens for every running call (without it: the model's maximum, up to a dollar),
+    # and answers 402 when the balance or the key's cap doesn't cover that. 100 lines need about 4,000 tokens
+    body = {"model": name, "usage": {"include": True}, "max_tokens": MAX_TOKENS,
+            "messages": [{"role": "system", "content": PROMPTS[prompt]}, {"role": "user", "content": batch}]}
     if nothink:
         body["reasoning"] = {"enabled": False}
     elif effort:
         body["reasoning"] = {"effort": effort}
     elif name in REASONING:
         body["reasoning"] = {"effort": "low"}
-    r = http_json("https://openrouter.ai/api/v1/chat/completions", body, {"Authorization": f"Bearer {OR_KEY}"})
+    r = openrouter(body)
     if "error" in r:
         raise RuntimeError(str(r["error"])[:200])
     u = r.get("usage", {})
@@ -163,6 +209,29 @@ def english_left(src, out):
         return set(re.findall(r"[a-z']+", x.lower())) & EN_WORDS
     return sum(1 for s, x in zip(src, out)
                if x and (len(words(x)) >= 3 or (len(words(x)) >= 2 and x.strip().lower() == s.strip().lower())))
+
+
+def result_file(out, model, passage):
+    return os.path.join(out, f"{model.replace(':', '_').replace('/', '_')}__{passage}.json")
+
+
+def write_json(path, obj, indent=None):
+    """In one step, so another thread never reads half a file."""
+    with open(path + ".tmp", "w") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=indent)
+    os.replace(path + ".tmp", path)
+
+
+def in_parallel(fn, jobs, workers):
+    """Results of fn(job) as they come in. After an error the waiting jobs are dropped: without that the pool first
+    finishes, and pays for, everything still in the queue."""
+    with cf.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(fn, job) for job in jobs]
+        try:
+            for fut in cf.as_completed(futures):
+                yield fut.result()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def run_one(model, ep):
@@ -186,14 +255,14 @@ def run_one(model, ep):
             break
     hyp = "\n".join(best["lines"])
     best.update({
-        "chrF": round(chrf(hyp, ep["ref"]), 2),
+        "chrF": round(chrf(hyp, ep["ref"]), 2) if ep.get("ref") else None,  # None: no human subtitle for this passage
         "missing": sum(1 for x in best["lines"] if not x.strip()),
         "english_left": english_left(ep["src"], best["lines"]),
         "too_long": sum(1 for x in best["lines"] for ln in x.splitlines() if len(ln) > 50),
         "out_chars": len(hyp.replace("\n", "")),
     })
-    with open(os.path.join(OUT, f"{model.replace(':', '_').replace('/', '_')}__{ep['id']}.json"), "w") as f:
-        json.dump(best, f, ensure_ascii=False)
+    if not best["error"]:  # a failed call is not a result: a rerun tries it again
+        write_json(result_file(OUT, model, ep["id"]), best)
     return best
 
 

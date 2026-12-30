@@ -8,18 +8,18 @@ same time window: "human" = the anchor), never which one it is. Rubric scores 0-
 style, overall) + up to 5 worst errors. Two judges from different families (Anthropic, OpenAI), so no judge rates
 "its own" candidates alone; jobs run in a shuffled order. Results: out/<RUN>/judge.json and judge-summary.json.
 """
-import concurrent.futures as cf
 import json
 import os
 import random
 import re
 import time
-import urllib.request
+
+import bench
 
 RUN = os.environ.get("RUN", "bench1")
 DIR = os.path.join(os.environ.get("OUT", "out"), RUN)
-OR_KEY = os.environ.get("OPENROUTER_KEY", "")
 JUDGES = os.environ.get("JUDGES", "anthropic/claude-sonnet-5.5,openai/gpt-6-sol").split(",")
+THIRD = os.environ.get("THIRD_JUDGE", "x-ai/grok-4.7")  # quarterly.py: from a maker without a model in the race
 MODELS = os.environ.get("MODELS", "human").split(",")
 RUBRIC = """You are a senior Dutch subtitle editor reviewing a Dutch subtitle for a TV series, against the English
 original. The Dutch may be made by a human subtitler or by software; judge only the result.
@@ -39,17 +39,14 @@ Answer ONLY with JSON: {"accuracy": n, "fluency": n, "style": n, "overall": n,
 
 
 def call(judge, prompt):
-    body = {"model": judge, "usage": {"include": True}, "temperature": 0,
+    body = {"model": judge, "usage": {"include": True}, "temperature": 0, "max_tokens": 8000,  # see bench.translate
             "messages": [{"role": "system", "content": RUBRIC}, {"role": "user", "content": prompt}]}
-    if judge.startswith("openai/"):
+    if not judge.startswith("anthropic/"):
         body["reasoning"] = {"effort": "low"}  # keep the judge's own thinking (cost) small
-    req = urllib.request.Request("https://openrouter.ai/api/v1/chat/completions", data=json.dumps(body).encode(),
-                                 method="POST", headers={"Content-Type": "application/json",
-                                                         "Authorization": f"Bearer {OR_KEY}"})
     err = None
     for attempt in range(3):
         try:
-            r = json.load(urllib.request.urlopen(req, timeout=300))
+            r = bench.openrouter(body, timeout=300)
             text = r["choices"][0]["message"]["content"] or ""
             m = re.search(r"\{.*\}", text, re.S)
             return json.loads(m.group(0)), float((r.get("usage") or {}).get("cost") or 0)
@@ -59,35 +56,51 @@ def call(judge, prompt):
     return {"error": err}, 0.0
 
 
-def main():
-    segs = json.load(open(os.path.join(DIR, "testset.json")))
+def run(folder, segs, models, judges, stop=lambda: False):
+    """Judge every model on every passage of segs; returns all judgements of the run. Judgements already in
+    judge.json are kept and not paid for again. stop() is asked before each call (budget)."""
+    path = os.path.join(folder, "judge.json")
+    out = []
+    if os.path.exists(path):
+        with open(path) as f:
+            out = [r for r in json.load(f) if isinstance(r.get("overall"), (int, float))]
+    done = {(r["judge"], r["model"], r["segment"]) for r in out}
     jobs = []
     for s in segs:
         english = "\n".join(f"{i + 1}. {t.replace(chr(10), ' / ')}" for i, t in enumerate(s["src"]))
-        for m in MODELS:
+        for m in models:
             if m == "human":
-                dutch = s["ref"].replace("\n\n", "\n")
+                dutch = (s.get("ref") or "").replace("\n\n", "\n")
             else:
-                f = os.path.join(DIR, f"{m.replace(':', '_').replace('/', '_')}__{s['id']}.json")
+                f = bench.result_file(folder, m, s["id"])
                 if not os.path.exists(f):
                     continue
-                dutch = "\n".join(x.replace("\n", " / ") for x in json.load(open(f))["lines"])
+                with open(f) as fh:
+                    dutch = "\n".join(x.replace("\n", " / ") for x in json.load(fh)["lines"])
+            if not dutch.strip():
+                continue
             prompt = f"ENGLISH:\n{english}\n\nDUTCH SUBTITLE (same passage):\n{dutch}"
-            for j in JUDGES:
-                jobs.append((j, m, s["id"], prompt))
+            jobs += [(j, m, s["id"], prompt) for j in judges if (j, m, s["id"]) not in done]
     random.Random(48).shuffle(jobs)  # no fixed order per model
 
-    def run(job):
+    def one(job):
         j, m, sid, prompt = job
+        if stop():
+            return {"judge": j, "model": m, "segment": sid, "usd": 0.0, "error": "budget reached"}
         res, usd = call(j, prompt)
         return {"judge": j, "model": m, "segment": sid, "usd": usd, **res}
 
-    out = []
-    with cf.ThreadPoolExecutor(max_workers=6) as pool:
-        for r in pool.map(run, jobs):
-            out.append(r)
-            print(json.dumps({k: r.get(k) for k in ("judge", "model", "segment", "overall", "usd", "error")}), flush=True)
-    json.dump(out, open(os.path.join(DIR, "judge.json"), "w"), ensure_ascii=False, indent=1)
+    for r in bench.in_parallel(one, jobs, 6):
+        out.append(r)
+        print(json.dumps({k: r.get(k) for k in ("judge", "model", "segment", "overall", "usd", "error")}), flush=True)
+        bench.write_json(path, out, indent=1)
+    return out
+
+
+def main():
+    with open(os.path.join(DIR, "testset.json")) as f:
+        segs = json.load(f)
+    out = run(DIR, segs, MODELS, JUDGES)
     summ = {}
     for m in MODELS:
         rs = [r for r in out if r["model"] == m and isinstance(r.get("overall"), (int, float))]
